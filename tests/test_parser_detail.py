@@ -125,6 +125,22 @@ def test_past_year_page() -> None:
 def test_emails_are_redacted_in_fixtures() -> None:
     d = parse_detail(load_fixture("detail_2611N00015.html"), "2611N00015")
     assert "伏せています" in d.office_contact
+    d2 = parse_detail(load_fixture("detail_web.html"), "2611N00215")
+    assert d2.office_contact.endswith("(メールアドレスはfixtureでは伏せています)")
+
+
+def test_no_email_address_remains_in_any_fixture() -> None:
+    """公開リポジトリに教員のアドレスを残さない(make_fixtures.py と同じ検出パターン)。"""
+    import re
+    from pathlib import Path
+
+    email = re.compile(
+        r"[A-Za-z0-9._%+-]+\s*(?:@|＠|\s+at\s+|\[at\]|\(at\)|＜at＞)\s*[A-Za-z0-9-]+(?:\s*\.\s*[A-Za-z0-9-]+)+",
+        re.IGNORECASE,
+    )
+    fixtures = Path(__file__).parent / "fixtures"
+    found = {p.name: email.findall(p.read_text(encoding="utf-8")) for p in sorted(fixtures.glob("*.html"))}
+    assert {k: v for k, v in found.items() if v} == {}
 
 
 def test_page_notice_is_captured() -> None:
