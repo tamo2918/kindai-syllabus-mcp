@@ -1,0 +1,9 @@
+# 開発・テスト用イメージ(依存のインストールとテストはコンテナ内で行う)
+FROM python:3.13.9-slim-trixie
+RUN pip install --no-cache-dir uv==0.13.12
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never PYTHONDONTWRITEBYTECODE=1
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-install-project --python /usr/local/bin/python3
+COPY . .
+RUN uv sync --frozen --python /usr/local/bin/python3

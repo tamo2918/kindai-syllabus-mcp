@@ -1,39 +1,52 @@
-"""公式サイトとのHTTP通信。
+"""公式サイトとのHTTP通信(読み取り専用)。
 
-- httpx + BeautifulSoup4。Playwrightは使わない(HTTP方式で実現できている間は)。
-- 送信間隔の下限(rate limit)・タイムアウトを設ける。
-- 読み取り専用: 送るのは検索フォームの送信(GET/POST)のみ。ログインはしない。
+礼儀のための決まり(コードで強制する):
+- 同時実行は1(通信全体をロックで直列化)
+- 送信間隔は MIN_INTERVAL_FLOOR(1秒)以上。これより短い指定は切り上げる
+- 毎日 02:00〜07:00 JST は送信しない(MaintenanceWindowError)
+- 送るのは検索フォームの取得・送信と詳細ページの取得のみ。ログインはしない
 """
 
 from __future__ import annotations
 
 import asyncio
-import re
 import time
-from typing import Any, Mapping
+from datetime import datetime
+from typing import Any, Awaitable, Callable, Mapping
 
 import httpx
-from bs4 import BeautifulSoup
 
-from .errors import CourseNotFoundError, UpstreamResponseError
-from .parser import DETAIL_URL_TEMPLATE, SEARCH_URL
+from .constants import (
+    DETAIL_URL_TEMPLATE,
+    ERROR_PATH,
+    JST,
+    MAINTENANCE_END_HOUR,
+    MAINTENANCE_START_HOUR,
+    MIN_INTERVAL_FLOOR,
+    SEARCH_URL,
+    SYLLABUS_NO_RE,
+    USER_AGENT,
+)
+from .errors import (
+    CourseNotFoundError,
+    FormStateRejectedError,
+    InvalidSyllabusNoError,
+    MaintenanceWindowError,
+    UpstreamResponseError,
+)
+from .parser import detect_maintenance
 
-DEFAULT_TIMEOUT = 20.0
-DEFAULT_MIN_INTERVAL = 1.0  # 秒。公式サイトの負荷を抑える下限間隔
+DEFAULT_TIMEOUT = 30.0
+DEFAULT_MIN_INTERVAL = 1.0
 
-USER_AGENT = "kindai-syllabus-mcp/0.1 (+https://kindai.ac.jp syllabus read-only cache MCP)"
 
-_ERROR_REDIRECT = "/customer/include/error.html"
+def in_maintenance_window(now: datetime) -> bool:
+    jst = now.astimezone(JST)
+    return MAINTENANCE_START_HOUR <= jst.hour < MAINTENANCE_END_HOUR
 
 
 class KindaiSyllabusClient:
-    """近畿大学シラバスの読み取りクライアント(非同期)。
-
-    検索フローは実測に基づく:
-    1. GET  sy01000.aspx (フォーム取得、Cookie/ViewState取得)
-    2. POST sy01000.aspx (btnSearch; 必要な隠しパラメータを引き回す)
-    事前のautopostback(学部変更)無しでも検索は通る(2026-11実測)。
-    """
+    """近畿大学シラバスの読み取りクライアント(非同期)。"""
 
     def __init__(
         self,
@@ -41,9 +54,12 @@ class KindaiSyllabusClient:
         min_interval: float = DEFAULT_MIN_INTERVAL,
         user_agent: str = USER_AGENT,
         http: httpx.AsyncClient | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        now: Callable[[], datetime] = lambda: datetime.now(JST),
     ) -> None:
-        self._timeout = timeout
-        self._min_interval = min_interval
+        self.min_interval = max(float(min_interval), MIN_INTERVAL_FLOOR)
         self._owned = http is None
         self._http = http or httpx.AsyncClient(
             timeout=httpx.Timeout(timeout),
@@ -54,134 +70,85 @@ class KindaiSyllabusClient:
             },
             follow_redirects=False,
         )
+        self._clock = clock
+        self._sleep = sleep
+        self._now = now
         self._lock = asyncio.Lock()
-        self._last_request_monotonic: float | None = None
+        self._last_request: float | None = None
+        self.request_count = 0
+        self.request_log: list[tuple[str, str]] = []
 
     async def aclose(self) -> None:
         if self._owned:
             await self._http.aclose()
 
+    def in_maintenance_window(self) -> bool:
+        return in_maintenance_window(self._now())
+
     # ---- 通信基本 ----
 
-    async def _throttle(self) -> None:
-        """全リクエスト間に下限間隔を設ける(公式サイトの負荷軽減)。"""
-        async with self._lock:
-            if self._last_request_monotonic is not None and self._min_interval > 0:
-                elapsed = time.monotonic() - self._last_request_monotonic
-                wait = self._min_interval - elapsed
+    async def _send(self, method: str, url: str, data: Mapping[str, str] | None = None) -> httpx.Response:
+        async with self._lock:  # 同時実行1: 送信から受信完了までを直列化
+            if self.in_maintenance_window():
+                raise MaintenanceWindowError(
+                    "公式サイトのメンテナンス時間帯(毎日 02:00〜07:00 JST)のため問い合わせません。"
+                )
+            if self._last_request is not None:
+                wait = self.min_interval - (self._clock() - self._last_request)
                 if wait > 0:
-                    await asyncio.sleep(wait)
-            self._last_request_monotonic = time.monotonic()
-
-    async def get(self, url: str) -> httpx.Response:
-        await self._throttle()
-        try:
-            resp = await self._http.get(url)
-        except httpx.HTTPError as exc:
-            raise UpstreamResponseError(f"GETに失敗: {url}: {exc}") from exc
+                    await self._sleep(wait)
+            try:
+                if method == "GET":
+                    resp = await self._http.get(url)
+                else:
+                    resp = await self._http.post(
+                        url, data=dict(data or {}), headers={"Content-Type": "application/x-www-form-urlencoded"}
+                    )
+            except httpx.HTTPError as exc:
+                raise UpstreamResponseError(f"{method} に失敗: {url}: {type(exc).__name__}") from exc
+            finally:
+                self._last_request = self._clock()
+                self.request_count += 1
+                self.request_log.append((method, url))
+        if resp.status_code == 503 or (resp.status_code == 200 and detect_maintenance(resp.text)):
+            raise MaintenanceWindowError("公式サイトがメンテナンス中の応答を返しました")
         if resp.status_code >= 400:
             raise UpstreamResponseError(f"HTTP {resp.status_code}: {url}")
         return resp
 
-    async def post_form(self, url: str, data: Mapping[str, Any]) -> httpx.Response:
-        await self._throttle()
-        try:
-            resp = await self._http.post(
-                url,
-                data={k: v for k, v in data.items() if v is not None},
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                follow_redirects=False,
-            )
-        except httpx.HTTPError as exc:
-            raise UpstreamResponseError(f"POSTに失敗: {url}: {exc}") from exc
-        if resp.status_code >= 400:
-            raise UpstreamResponseError(f"HTTP {resp.status_code}: {url}")
-        return resp
+    @staticmethod
+    def _is_error_redirect(resp: httpx.Response) -> bool:
+        return resp.status_code in (301, 302, 303, 307, 308) and ERROR_PATH in resp.headers.get("location", "")
 
     # ---- 検索 ----
 
     async def fetch_search_form(self) -> str:
-        """検索フォームHTML(隠しパラメータ含む)。"""
-        resp = await self.get(SEARCH_URL)
+        resp = await self._send("GET", SEARCH_URL)
+        if resp.status_code != 200:
+            raise UpstreamResponseError(f"検索フォームの取得で想定外の応答: HTTP {resp.status_code}")
         return resp.text
 
-    async def search(
-        self,
-        faculty: str | None = None,
-        course_name: str | None = None,
-        teacher: str | None = None,
-        keyword: str | None = None,
-        sort: str | None = None,
-        extra_fields: Mapping[str, str] | None = None,
-    ) -> str:
-        """検索を1回実行して結果HTMLを返す。
-
-        - faculty: 学部selectのvalue(例 '111')。条件があるときだけ送る。
-        - sort: dropDownSortのvalue。
-        - extra_fields: cbHSS_001 のような checkbox や検証済みの追加条件。
-        """
-        form_html = await self.fetch_search_form()
-        fields = _collect_form_fields(form_html)
-        fields["__EVENTTARGET"] = ""
-        fields["__EVENTARGUMENT"] = ""
-        fields["__LASTFOCUS"] = ""
-        if faculty:
-            fields["dropDownListGakubu"] = faculty
-        if sort:
-            fields["dropDownSort"] = sort
-        if course_name:
-            fields["txtJoukenKamokuMei"] = course_name
-        if teacher:
-            fields["txtJoukenKyoinMei"] = teacher
-        if keyword:
-            fields["txtJoukenKeyword"] = keyword
-        if extra_fields:
-            fields.update(extra_fields)
-        fields["btnSearch"] = "検索"
-        fields.pop("btnSearchReset", None)
-
-        resp = await self.post_form(SEARCH_URL, fields)
-        html = resp.text
-        if "共通エラー" in html:
-            raise UpstreamResponseError("検索処理が共通エラーを返しました(条件・構成を見直してください)")
-        return html
+    async def post_search_form(self, data: Mapping[str, str]) -> str:
+        """検索フォームを送信する(検索・学部変更の postback 共通)。"""
+        resp = await self._send("POST", SEARCH_URL, data)
+        if self._is_error_redirect(resp):
+            raise FormStateRejectedError("公式サイトがフォーム状態を受け付けませんでした(共通エラーへのリダイレクト)")
+        if resp.status_code != 200:
+            raise UpstreamResponseError(f"検索の送信で想定外の応答: HTTP {resp.status_code}")
+        return resp.text
 
     # ---- 詳細 ----
 
     async def fetch_detail(self, syllabus_no: str) -> str:
-        """詳細ページHTML。不正ID(実測: 302→共通エラー)は CourseNotFoundError。"""
-        if not re.fullmatch(r"\d{2}[0-9A-Z]{8}", syllabus_no):
-            # 実測: 10文字 = 年度2桁 + 学部等コード2桁 + 6文字英数字
-            # 例: 2611N00215 / 2611100030 / 26Z1100070
+        if not SYLLABUS_NO_RE.fullmatch(syllabus_no or ""):
+            raise InvalidSyllabusNoError(f"シラバス番号の形式が不正です: {syllabus_no!r} (例: 2611N00215)")
+        resp = await self._send("GET", DETAIL_URL_TEMPLATE.format(no=syllabus_no))
+        if self._is_error_redirect(resp):
             raise CourseNotFoundError(
-                f"シラバス番号の形式が不正です: {syllabus_no!r} (例: 2611N00215)"
+                f"シラバス番号 {syllabus_no} は公開されていません(公式は共通エラーへ誘導。存在しない番号・未公開年度など)"
             )
-        url = DETAIL_URL_TEMPLATE.format(no=syllabus_no)
-        resp = await self.get(url)
-        if resp.status_code in (301, 302, 303, 307, 308):
-            location = resp.headers.get("location", "")
-            if _ERROR_REDIRECT in location:
-                raise CourseNotFoundError(
-                    f"シラバス番号 {syllabus_no} は公開データとして存在しません(共通エラーへの誘導)"
-                )
-            raise UpstreamResponseError(f"想定外のリダイレクト: {location}")
-        html = resp.text
-        if "共通エラー" in html:
-            raise CourseNotFoundError(f"シラバス番号 {syllabus_no} は存在しません(共通エラー)")
-        if f"syllabusno={syllabus_no}" not in html:
+        if resp.status_code != 200:
+            raise UpstreamResponseError(f"詳細ページで想定外の応答: HTTP {resp.status_code}")
+        if f"syllabusno={syllabus_no}" not in resp.text and syllabus_no not in resp.text:
             raise UpstreamResponseError("詳細ページ応答に要求したシラバス番号が現れませんでした")
-        return html
-
-
-def _collect_form_fields(html: str) -> dict[str, str]:
-    """ASP.NETフォームの隠し・テキストパラメータ収集(__VIEWSTATE等を引き回す)。"""
-    soup = BeautifulSoup(html, "html.parser")
-    fields: dict[str, str] = {}
-    for inp in soup.find_all("input"):
-        type_ = (inp.get("type") or "").lower()
-        name = inp.get("name")
-        if not name or type_ in ("submit", "image", "checkbox", "button", "file"):
-            continue
-        value = inp.get("value", "") or ""
-        fields[name] = value
-    return fields
+        return resp.text

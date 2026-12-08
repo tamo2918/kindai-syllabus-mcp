@@ -12,28 +12,36 @@ class KindaiSyllabusError(Exception):
 
 
 class InvalidSyllabusNoError(KindaiSyllabusError):
-    """シラバス番号の形式が不正。
+    """シラバス番号の形式が不正(リクエスト前に弾く)。"""
 
-    実測ではシラバス番号は 2611N00215 / 2611100030 / 26Z1100070 のように
-    「年度2桁 + 学部等2桁 + 6文字の英数字」の10文字。
-    形式の推測はしないが、明らかに形式外の入力はリクエスト前に弾く。
-    """
+
+class InvalidSearchConditionError(KindaiSyllabusError):
+    """検索条件が空、または検索フォームに存在しない値が指定された。"""
 
 
 class CourseNotFoundError(KindaiSyllabusError):
-    """存在しないシラバス番号、または公開側のエラーページ応答。
+    """存在しないシラバス番号(公式は 302 → /customer/include/error.html)。"""
 
-    実測: 不正IDは HTTP 302 -> /customer/include/error.html (共通エラー)。
-    """
+
+class SearchTooBroadError(KindaiSyllabusError):
+    """公式検索の上限(4000件)を超えた。条件を絞る必要がある。"""
 
 
 class SearchLayoutError(KindaiSyllabusError):
-    """検索結果ページの構造が解析時と異なる(HTML構造変化を検出)。"""
+    """検索フォーム/結果ページの構造が想定と異なる(HTML構造変化を検出)。"""
 
 
 class DetailLayoutError(KindaiSyllabusError):
-    """詳細ページの構造が解析時と異なる(HTML構造変化を検出)。"""
+    """詳細ページの構造が想定と異なる(HTML構造変化を検出)。"""
 
 
 class UpstreamResponseError(KindaiSyllabusError):
     """通信または応答自体の問題(タイムアウト、想定外ステータス等)。"""
+
+
+class FormStateRejectedError(UpstreamResponseError):
+    """送ったフォーム状態(ViewState/EventValidation)を公式が受け付けなかった(302 → 共通エラー)。"""
+
+
+class MaintenanceWindowError(KindaiSyllabusError):
+    """メンテナンス時間帯(毎日 02:00〜07:00 JST)、またはメンテナンス表示の応答。送信しない/できない。"""

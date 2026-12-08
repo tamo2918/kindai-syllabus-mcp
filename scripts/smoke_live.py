@@ -1,9 +1,10 @@
-"""実サイトとの突き合わせスモーク(手動実行用・pytestには含めない)。
+"""実サイトとの突き合わせスモーク(手動実行用・pytest には含めない)。
 
-実通信が発生するため、通常は行わない。公式サイトへの負荷を抑えるため
-1回の実行で3リクエスト(詳細1・検索1・フォーム1)に制限している。
+公式サイトに問い合わせるので、明示的に KINDAI_SYLLABUS_LIVE_SMOKE=1 を付けたときだけ動く。
+1回の実行で最大4リクエスト(フォーム GET 1、学部 postback 1、検索 POST 1、詳細 GET 1)。
+送信間隔は1秒以上・逐次。02:00〜07:00 JST は送信しない。キャッシュは使わない(毎回新しい一時DB)。
 
-    uv run python scripts/smoke_live.py
+    KINDAI_SYLLABUS_LIVE_SMOKE=1 python scripts/smoke_live.py
 """
 
 from __future__ import annotations
@@ -12,70 +13,57 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from kindai_syllabus_mcp.cache import SyllabusCache
+from kindai_syllabus_mcp.client import KindaiSyllabusClient
+from kindai_syllabus_mcp.service import SyllabusService
 
-from kindai_syllabus_mcp.cache import SyllabusCache  # noqa: E402
-from kindai_syllabus_mcp.client import KindaiSyllabusClient  # noqa: E402
-from kindai_syllabus_mcp.service import SyllabusService  # noqa: E402
+MAX_REQUESTS = 4
 
 
 async def main() -> int:
-    cache = SyllabusCache(db_path=os.environ.get(
-        "KINDAI_SYLLABUS_DB",
-        os.path.join(os.path.dirname(__file__), "..", "data", "smoke-cache.sqlite3"),
-    ))
-    svc = SyllabusService(
-        client=KindaiSyllabusClient(
-            timeout=20.0,
-            min_interval=max(1.0, float(os.environ.get("KINDAI_SYLLABUS_MIN_INTERVAL", "1"))),
-        ),
-        cache=cache,
-    )
-    failures = 0
+    client = KindaiSyllabusClient(min_interval=2.0)
+    if client.in_maintenance_window():
+        print("メンテナンス時間帯(02:00〜07:00 JST)なので実行しません")
+        return 2
+    svc = SyllabusService(client=client, cache=SyllabusCache(os.path.join(tempfile.mkdtemp(), "smoke.sqlite3")))
+    checks: dict[str, bool] = {}
     try:
-        # 1) 既知のシラバス番号から詳細取得 (公式例: 2611N00215)
-        detail = await svc.get_course("2611N00215", refresh=True)
-        checks = {
-            "syllabus_no": detail.syllabus_no == "2611N00215",
-            "academic_year": detail.academic_year == 2026,
-            "course_name": detail.course_name == "アプリケーション開発実習１",
-            "evaluation": bool(detail.evaluation),
-            "lesson_plan": bool(detail.lesson_plan and len(detail.lesson_plan) >= 6),
-            "prep_review": bool(detail.lesson_plan and detail.lesson_plan[0].preparation and detail.lesson_plan[0].review),
-            "source_url": detail.url.endswith("SY01010.aspx?syllabusno=2611N00215"),
-        }
-        print("[detail]", json.dumps(checks, ensure_ascii=False))
-        if not all(checks.values()):
-            failures += 1
-        print("  fetched_at:", detail.fetched_at.isoformat())
-        print("  name:", detail.course_name, "| teachers:", detail.teachers, "| credits:", detail.credits_text)
-
-        # 2) 検索 (確認済み条件: 科目名/教員名/キーワード/学部)
-        search = await svc.search_courses(course_name="データサイエンス", page=1, page_size=5, refresh=True)
-        checks2 = {
-            "has_items": len(search["items"]) > 0,
-            "source_url": search["source_url"].endswith("sy01000.aspx"),
-        }
-        print("[search]", json.dumps(checks2, ensure_ascii=False), "total=", search["total"])
-        if search["items"]:
-            first = search["items"][0]
-            print("  first:", first["syllabus_no"], first["course_name"], first["teachers"])
-        if not all(checks2.values()):
-            failures += 1
-
-        # 3) 学部コード一覧
-        faculties = await svc.list_faculties()
-        codes = [f["code"] for f in faculties]
-        checks3 = {"111" in codes and "Z11" in codes}
-        print("[faculties]", f"n={len(faculties)} ok={checks3}")
-        if not all(checks3):
-            failures += 1
+        # 1) 学部→学科の postback(フォーム GET + postback POST)
+        deps = await svc.list_departments("11N")
+        checks["departments_11N"] = "情報学科" in [d["label"] for d in deps["departments"]]
+        opts = await svc.list_search_options()
+        checks["twelve_groups"] = all(g["options"] for g in opts["filters"])
+        checks["nez_code_0010"] = any(
+            o["code"] == "0010" and o["label"] == "1年次" for g in opts["filters"] if g["argument"] == "year_level"
+            for o in g["options"]
+        )
+        # 2) 学科+開講期+科目名で検索(POST 1回。状態は 1) のものを再利用)
+        res = await svc.search_courses(
+            faculty="11N", department="情報学科", course_name="プログラミング", term=["前期", "後期"]
+        )
+        checks["search_has_items"] = res["total"] > 0
+        checks["search_all_11N"] = all(i["faculty"] == "情報学部" for i in res["items"])
+        print("[search]", res["total"], [(i["syllabus_no"], i["course_name"]) for i in res["items"][:5]])
+        # 3) 詳細(GET 1回)
+        d = await svc.get_course("2611N00015")
+        checks["detail_name"] = d.course_name == "プログラミング基礎１"
+        checks["detail_29_fields"] = len(d.fields) == 29 and not d.unknown_fields
+        checks["detail_15_sessions"] = bool(d.lesson_plan) and len(d.lesson_plan) == 15
+        checks["detail_eval_items"] = bool(d.evaluation_items)
     finally:
         await svc.aclose()
+    checks["request_budget"] = client.request_count <= MAX_REQUESTS
+    print(json.dumps(checks, ensure_ascii=False, indent=1))
+    print("requests:", client.request_count, client.request_log)
+    failures = [k for k, v in checks.items() if not v]
     print("FAILURES:", failures)
     return 1 if failures else 0
 
 
 if __name__ == "__main__":
+    if os.environ.get("KINDAI_SYLLABUS_LIVE_SMOKE") != "1":
+        print("公式サイトに問い合わせるスモークです。KINDAI_SYLLABUS_LIVE_SMOKE=1 を付けて実行してください", file=sys.stderr)
+        raise SystemExit(2)
     raise SystemExit(asyncio.run(main()))
